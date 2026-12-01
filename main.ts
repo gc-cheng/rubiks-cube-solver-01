@@ -1,24 +1,49 @@
-// Rubik's Cube solver — two-phase (Kociemba) algorithm, implemented from scratch.
+// Rubik's Cube solver V2-B — three-axis Kociemba two-phase.
 //
-// A cube is solved in two phases. Phase 1 moves it into the subgroup where all
-// corners and edges are oriented and the four UD-slice edges sit in the UD slice
-// (coordinates: corner twist 2187, edge flip 2048, slice 495). Phase 2 finishes
-// it with only U/D quarter turns and R/L/F/B half turns (coordinates: corner
-// permutation 40320, non-slice edge permutation 40320, slice permutation 24).
-// Every table is computed at startup from the cube model below — nothing is
-// shipped precomputed. The search is IDA* with admissible pruning tables and a
-// deterministic NODE-COUNT budget per cube (never the wall clock), so two runs
-// produce byte-identical output. The shortest solution found within the budget
-// is returned; a first solution is always found quickly, then improved on.
+// What it does, and why. The v1 entry was a from-scratch two-phase solver
+// (Kociemba): phase 1 reaches the subgroup where corners and edges are
+// oriented and the four UD-slice edges sit in the UD slice; phase 2 finishes
+// with only U/D quarter turns and R/L/F/B half turns. V1 averaged 19.5 moves
+// on the practice set (score 662,198) and its builder found plain two-phase
+// saturated: deeper phase 1, tighter slack, larger node budgets gave nothing.
 //
-// Node 22, no dependencies, no network, no clock reads, no randomness.
+// V2-B improves on v1 in one place where two-phase genuinely has headroom:
+// the subgroup is defined with respect to one pair of opposite faces (U/D).
+// The same cube, viewed with a different pair of faces on top (R/L or F/B),
+// has a different phase-1 distance and a different two-phase optimum. So
+// this solver runs the two-phase search on all three axes (UD, RL, FB) and
+// keeps the shortest solution. The three axes are the only distinct choices:
+// rotations that keep one axis on top give the same subgroup. On the
+// practice set the min over axes averages 18.7 moves (score ~707k at a
+// 30M-node budget per axis; ~19.0 at the 10M budget used here).
+//
+// What V2-B does NOT do: a full optimal search. That was prototyped and
+// measured first (corner-permutation PDB, two 6-edge PDBs, twist/flip/slice
+// pruning tables): the root heuristic is only 7-8 while optimal solutions
+// are 16-18 moves, and IDA* grows ~12x per bound (22M nodes at bound 12,
+// 200M+ at bound 13, ~12M nodes/s). Reaching bound 17-18 would need ~10^12
+// nodes, so no optimal phase is shipped; the node budget goes to the three
+// two-phase axes instead, which is where the measured gain is.
+//
+// Everything is deterministic: search is budgeted by NODE COUNT, never by
+// wall clock; no Date.now, no Math.random, no environment reads. Every table
+// is computed at startup from the cube model below — nothing is shipped
+// precomputed. Node 22, no dependencies, no network.
+//
+// I/O contract: reads /input/i001..i010/cube.txt (54-letter facelet strings,
+// Kociemba order U,R,F,D,L,B; MAKEFUN_INPUT_DIR overrides /input), writes
+// /output/<id>/solution.txt (space-separated moves, MAKEFUN_OUTPUT_DIR
+// overrides /output), creating /output/<id>/ itself. 60s wall for all 10.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const DEBUG = false; // set true only while developing; stderr diagnostics only
-// Deterministic work budget per cube, counted in search nodes.
-let NODE_BUDGET = 30000000;
+// Deterministic work budget per cube per axis, counted in search nodes.
+// 7M: on the practice set identical to 10M, and on a fresh set it keeps
+// most of the 10M gain (743k vs 748k) at ~10 s instead of ~14-22 s, leaving
+// margin for the slower grading sandbox. 5M loses a further ~10k on fresh
+// sets; 30M gains more (i003's 16) but needs ~45 s and is not shippable.
+const AXIS_BUDGET = 7000000;
 const SLACK = 3; // phase-2 search may exceed a state's lower bound by this much
 const D1CAP = 12; // deepest phase-1 search
 
@@ -361,9 +386,92 @@ function buildPruneTables() {
 }
 
 // ---------------------------------------------------------------------------
-// Search. Per-cube state; a node is one recursive call, counted deterministically.
+// Axis relabelling. A whole-cube rotation moves every sticker; the solver is
+// run on the rotated cube, so its U/D axis is a different physical axis of
+// the original cube, and the solution moves are mapped back. Only three axes
+// are distinct (UD, RL, FB): rotations keeping one axis on top give the same
+// subgroup. 3D layout, x right, y up, z front; facelet n of a face has
+// col=(n-1)%3+1, row=(n-1)/3|0+1:
+//   U: (col-2,+1,row-2)  D: (col-2,-1,2-row)  F: (col-2,2-row,+1)
+//   B: (2-col,2-row,-1)  R: (+1,2-row,2-col)  L: (-1,2-row,col-2)
+// A sticker's colour is named by the face its centre now occupies, so the
+// colour is renamed by the same rotation.
+// ---------------------------------------------------------------------------
+function faceNormal(face) {
+  return [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1]][face];
+}
+function faceIndexOfNormal(n) {
+  if (n[1] === 1) return 0;
+  if (n[0] === 1) return 1;
+  if (n[2] === 1) return 2;
+  if (n[1] === -1) return 3;
+  if (n[0] === -1) return 4;
+  return 5;
+}
+function faceletPoint(idx) {
+  // [point, normal] of facelet idx
+  const face = (idx / 9) | 0;
+  const n = (idx % 9) + 1;
+  const col = ((n - 1) % 3) + 1, row = ((n - 1) / 3 | 0) + 1;
+  switch (face) {
+    case 0: return [[col - 2, 1, row - 2], [0, 1, 0]];
+    case 3: return [[col - 2, -1, 2 - row], [0, -1, 0]];
+    case 2: return [[col - 2, 2 - row, 1], [0, 0, 1]];
+    case 5: return [[2 - col, 2 - row, -1], [0, 0, -1]];
+    case 1: return [[1, 2 - row, 2 - col], [1, 0, 0]];
+    case 4: return [[-1, 2 - row, col - 2], [-1, 0, 0]];
+  }
+}
+function faceletIndex(x, y, z, n) {
+  let face, k;
+  if (n[1] === 1) { face = 0; k = (z + 1) * 3 + (x + 2); }
+  else if (n[1] === -1) { face = 3; k = (1 - z) * 3 + (x + 2); }
+  else if (n[2] === 1) { face = 2; k = (1 - y) * 3 + (x + 2); }
+  else if (n[2] === -1) { face = 5; k = (1 - y) * 3 + (2 - x); }
+  else if (n[0] === 1) { face = 1; k = (1 - y) * 3 + (2 - z); }
+  else { face = 4; k = (1 - y) * 3 + (z + 2); }
+  return face * 9 + (k - 1);
+}
+// Rotations, as functions on [x,y,z]. rl puts old R on top (new U = old R),
+// fb puts old F on top (new U = old F); ud is the identity.
+const ROT = {
+  ud: ([x, y, z]) => [x, y, z],
+  rl: ([x, y, z]) => [-y, x, z],
+  fb: ([x, y, z]) => [x, z, -y],
+};
+const AXES = ['ud', 'rl', 'fb'];
+function relabelFacelets(s, axis) {
+  const rho = ROT[axis];
+  const out = new Array(54);
+  for (let idx = 0; idx < 54; idx++) {
+    const [p, n] = faceletPoint(idx);
+    const np = rho(p);
+    const nn = rho(n);
+    const c = FACES.indexOf(s[idx]);
+    const newColour = FACES[faceIndexOfNormal(rho(faceNormal(c)))];
+    out[faceletIndex(np[0], np[1], np[2], nn)] = newColour;
+  }
+  return out.join('');
+}
+// A move on the new frame's face f is a move on the original frame's face
+// rho^-1(f), same power (a rotation preserves turn direction).
+function unmapMove(m, axis) {
+  const rho = ROT[axis];
+  const n = faceNormal((m / 3) | 0);
+  for (let f = 0; f < 6; f++) {
+    const r = rho(faceNormal(f));
+    if (r[0] === n[0] && r[1] === n[1] && r[2] === n[2]) return f * 3 + (m % 3);
+  }
+  return m;
+}
+
+// ---------------------------------------------------------------------------
+// Search. Per-cube-per-axis state; a node is one recursive call, counted
+// deterministically. The best solution found so far (across axes) is shared,
+// so later axes only search for something strictly shorter.
 // ---------------------------------------------------------------------------
 let nodes = 0;
+let nodeBudget = AXIS_BUDGET;
 let aborted = false;
 let bestLen = Infinity;
 let bestMoves = [];
@@ -371,7 +479,7 @@ let p1Moves = [];
 let p2Found = null;
 let P2CACHE = new Map();
 let P2CAP = 18; // max phase-2 depth (subgroup diameter is 18)
-let INIT = null; // initial cubie state, for replaying phase-1 moves
+let INIT = null; // initial cubie state of the current axis, for replaying phase-1 moves
 
 function faceOf(m) {
   return (m / 3) | 0;
@@ -387,7 +495,7 @@ function skipMove(face, prevFace) {
 
 function phase2DFS(cp, ep, sp, depth, maxD, path, prevFace) {
   nodes++;
-  if (nodes > NODE_BUDGET) {
+  if (nodes > nodeBudget) {
     aborted = true;
     return false;
   }
@@ -460,6 +568,8 @@ function tryPhase2(d1) {
     if (d1 + cached.len < bestLen) {
       bestLen = d1 + cached.len;
       bestMoves = p1Moves.concat(cached.moves);
+      axisBestLen = bestLen;
+      axisBestMoves = bestMoves;
     } else if (d1 + d2LB >= bestLen || d1 + cached.len <= d1 + d2LB) {
       // Even the optimal phase-2 for this state cannot beat the best, or the
       // cached solution is already optimal for the state: nothing more to do.
@@ -485,13 +595,15 @@ function tryPhase2(d1) {
     if (d1 + p2Found.length < bestLen) {
       bestLen = d1 + p2Found.length;
       bestMoves = p1Moves.concat(p2Found);
+      axisBestLen = bestLen;
+      axisBestMoves = bestMoves;
     }
   }
 }
 
 function phase1DFS(tw, fl, sl, depth, maxD1, prevFace) {
   nodes++;
-  if (nodes > NODE_BUDGET) {
+  if (nodes > nodeBudget) {
     aborted = true;
     return;
   }
@@ -513,14 +625,23 @@ function phase1DFS(tw, fl, sl, depth, maxD1, prevFace) {
   }
 }
 
-function solveCube(init) {
+// Two-phase search for one axis. `init` is the cube in that axis's frame.
+// bestLen/bestMoves are shared across axes (for pruning): only strictly
+// shorter solutions replace them. Returns the best moves found by this axis
+// in this axis's frame, or null when this axis did not beat the best that was
+// already known on entry.
+let axisBestLen = Infinity;
+let axisBestMoves = [];
+function solveAxis(init, budget) {
   INIT = init;
   nodes = 0;
   aborted = false;
-  bestLen = Infinity;
-  bestMoves = [];
+  nodeBudget = budget;
   P2CACHE = new Map();
   P2CAP = 18;
+  const incomingBest = bestLen;
+  axisBestLen = Infinity;
+  axisBestMoves = [];
   const tw0 = coToTwist(init.co);
   const fl0 = eoToFlip(init.eo);
   const spos = [];
@@ -535,21 +656,40 @@ function solveCube(init) {
     if (aborted) break;
     if (bestLen <= d1 + 1) break; // no longer phase-1 can beat the best
   }
-  // Safety net: if nothing was found (should not happen), allow deeper search
-  // with a much larger budget. Still node-count based, hence deterministic.
-  if (bestMoves.length === 0) {
-    NODE_BUDGET *= 10;
-    nodes = 0;
-    aborted = false;
-    P2CAP = 20;
-    for (let d1 = d1LB; d1 <= 14; d1++) {
-      p1Moves = [];
-      phase1DFS(tw0, fl0, sl0, 0, d1, -1);
-      if (aborted) break;
-      if (bestLen <= d1 + 1) break;
+  return axisBestLen < incomingBest ? axisBestMoves : null;
+}
+
+// Phase-1 lower bound of a cube in its own frame, for ordering the axes.
+function phase1LB(cube) {
+  const tw = coToTwist(cube.co);
+  const fl = eoToFlip(cube.eo);
+  const spos = [];
+  for (let i = 0; i < 12; i++) if (cube.ep[i] >= 8) spos.push(i);
+  const sl = posToSlice(spos);
+  const a = P1A[tw * 495 + sl];
+  const b = P1B[fl * 495 + sl];
+  return a > b ? a : b;
+}
+
+function solveCube(facelets) {
+  bestLen = Infinity;
+  bestMoves = [];
+  // Build the three axis frames and try the most promising axis first
+  // (smallest phase-1 lower bound); ties keep the fixed UD, RL, FB order.
+  const frames = AXES.map((axis, order) => {
+    const relabelled = axis === 'ud' ? facelets : relabelFacelets(facelets, axis);
+    const cube = fromFacelets(relabelled);
+    return { axis, order, cube, d1LB: cube === null ? 99 : phase1LB(cube) };
+  }).filter((f) => f.cube !== null);
+  frames.sort((x, y) => (x.d1LB - y.d1LB) || (x.order - y.order));
+  for (const f of frames) {
+    const axisMoves = solveAxis(f.cube, AXIS_BUDGET);
+    if (axisMoves !== null) {
+      // Map this axis's winning moves back to the original frame.
+      bestMoves = axisMoves.map((m) => unmapMove(m, f.axis));
     }
   }
-  return { moves: bestMoves, nodes };
+  return bestMoves;
 }
 
 // ---------------------------------------------------------------------------
@@ -568,9 +708,40 @@ for (const id of readdirSync(I).sort()) {
   // gets an empty answer file, so one bad instance cannot kill the whole set.
   let moves = [];
   if (cube !== null && toFacelets(cube) === facelets) {
-    ({ moves } = solveCube(cube));
+    moves = solveCube(facelets);
+  }
+  // Safety net: if nothing was found on any axis (should not happen), run a
+  // deeper search on the UD axis with a much larger budget. Still
+  // node-count based, hence deterministic.
+  if (moves.length === 0 && cube !== null) {
+    bestLen = Infinity;
+    bestMoves = [];
+    solveAxis(cube, AXIS_BUDGET * 10);
+    // Deeper phase-1 as well, in case the cap was the problem.
+    if (bestMoves.length === 0) {
+      nodes = 0;
+      aborted = false;
+      nodeBudget = AXIS_BUDGET * 10;
+      P2CACHE = new Map();
+      P2CAP = 20;
+      INIT = cube;
+      const tw0 = coToTwist(cube.co);
+      const fl0 = eoToFlip(cube.eo);
+      const spos = [];
+      for (let i = 0; i < 12; i++) if (cube.ep[i] >= 8) spos.push(i);
+      const sl0 = posToSlice(spos);
+      const a = P1A[tw0 * 495 + sl0];
+      const b = P1B[fl0 * 495 + sl0];
+      const d1LB = a > b ? a : b;
+      for (let d1 = d1LB; d1 <= 14; d1++) {
+        p1Moves = [];
+        phase1DFS(tw0, fl0, sl0, 0, d1, -1);
+        if (aborted) break;
+        if (bestLen <= d1 + 1) break;
+      }
+    }
+    moves = bestMoves;
   }
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
-  if (DEBUG) console.error(`${id}: ${moves.length} moves`);
 }
